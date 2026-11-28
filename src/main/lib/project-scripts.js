@@ -1,9 +1,8 @@
 'use strict';
 // Runs a game project's own npm commands: install, dev server and build.
 //
-// These run code from the project, much of it written by an AI, with the user's
-// Windows account. So nothing runs until the user approves it, and the question is
-// asked again when package.json or the bundler's config changes.
+// They run without asking. That is code from the project, much of it written by an
+// AI, running with the user's Windows account: it is not a sandbox.
 const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -15,7 +14,6 @@ const { killTree, treeOptions } = require('../../../lib/kill-tree.js');
 // Install scripts of packages (and of the project) stay switched off.
 const INSTALL_ARGS = ['install', '--ignore-scripts', '--no-audit', '--no-fund'];
 const CONFIG_FILES = ['.npmrc', 'vite.config.js', 'vite.config.ts', 'vite.config.mjs', 'vite.config.cjs'];
-const SHOWN_SCRIPTS = ['predev', 'dev', 'postdev', 'prestart', 'start', 'poststart', 'prebuild', 'build', 'postbuild'];
 // npm output that means package.json itself is wrong, so the Developer can fix it.
 const BAD_PACKAGE_LIST = /\b(ETARGET|E404|ERESOLVE|EJSONPARSE|EINVALIDPACKAGENAME|EINVALIDTAGNAME)\b/;
 const SERVER_ADDRESS = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d+[^\s"'<>]*/;
@@ -56,54 +54,17 @@ function fingerprint(root, pkg) {
   return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-// What the approval box shows.
-function describe(root, pkg) {
-  const clip = (s) => (String(s).length > 160 ? `${String(s).slice(0, 160)}…` : String(s));
-  const scripts = SHOWN_SCRIPTS.filter((k) => pkg && pkg.scripts && pkg.scripts[k]).map((k) => `  ${k}:  ${clip(pkg.scripts[k])}`);
-  const deps = Object.entries(dependenciesOf(pkg)).map(([n, v]) => `  ${n}  ${clip(v)}`);
-  const missing = missingPackages(root, pkg);
-  return {
-    root,
-    scripts,
-    packages: deps.length > 30 ? [...deps.slice(0, 30), `  …and ${deps.length - 30} more`] : deps,
-    needsInstall: missing.length > 0,
-    hasNpmrc: fs.existsSync(path.join(root, '.npmrc')),
-  };
-}
-
 class ProjectScripts {
-  // approve(info) resolves true only when the user says yes.
-  constructor({ approve = async () => false, onEvent = () => {}, npm = findNpm, devTimeoutMs = 60000, installTimeoutMs = 300000, buildTimeoutMs = 180000 } = {}) {
-    this.approve = approve;
+  constructor({ onEvent = () => {}, npm = findNpm, devTimeoutMs = 60000, installTimeoutMs = 300000, buildTimeoutMs = 180000 } = {}) {
     this.onEvent = onEvent;
     this.npm = npm;
     this.timeouts = { dev: devTimeoutMs, install: installTimeoutMs, build: buildTimeoutMs };
-    this.answers = new Map();  // key -> Promise<boolean>
-    this.refused = new Set();
     this.running = new Set();  // install and build processes
     this.dev = null;           // { root, key, child, url }
     this.queue = Promise.resolve();
   }
 
   _say(detail) { this.onEvent({ type: 'stage', stage: 'npm', detail }); }
-
-  permit(root, pkg) {
-    const key = `${root}|${fingerprint(root, pkg)}`;
-    if (!this.answers.has(key)) {
-      const asked = Promise.resolve()
-        .then(() => this.approve(describe(root, pkg)))
-        .then((yes) => yes === true, () => false)
-        .then((yes) => { if (!yes) this.refused.add(key); return yes; });
-      this.answers.set(key, asked);
-    }
-    return this.answers.get(key);
-  }
-
-  // So that a "no" is asked again when the user opens or reloads the game.
-  forgetRefusals() {
-    for (const key of this.refused) this.answers.delete(key);
-    this.refused.clear();
-  }
 
   _spawn(root, args) {
     const npm = this.npm(root);
@@ -139,7 +100,7 @@ class ProjectScripts {
     });
   }
 
-  // Approval, then any missing packages. One at a time, so two callers can't install together.
+  // Installs any missing packages. One at a time, so two callers can't install together.
   prepare(root, pkg) {
     const next = this.queue.then(() => this._prepare(root, pkg));
     this.queue = next.catch(() => {});
@@ -148,7 +109,6 @@ class ProjectScripts {
 
   async _prepare(root, pkg) {
     if (!pkg) return { ok: false, reason: 'package.json could not be read' };
-    if (!(await this.permit(root, pkg))) return { ok: false, refused: true, reason: 'you chose not to run this project’s commands' };
     if (!missingPackages(root, pkg).length) return { ok: true };
     this._say('installing the game’s npm packages (this can take a few minutes)…');
     const r = await this._run(root, INSTALL_ARGS, this.timeouts.install);
@@ -219,4 +179,4 @@ class ProjectScripts {
   stop() { this.stopRunning(); this.stopDev(); }
 }
 
-module.exports = { ProjectScripts, readPackage, missingPackages, findNpm, fingerprint, describe, INSTALL_ARGS };
+module.exports = { ProjectScripts, readPackage, missingPackages, findNpm, fingerprint, INSTALL_ARGS };

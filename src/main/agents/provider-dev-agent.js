@@ -30,7 +30,9 @@ You MUST respond ONLY with file blocks, one per file you create or fully rewrite
 Rules:
 - ALWAYS output the COMPLETE contents of every file you touch — never diffs, never placeholders, never "... rest unchanged".
 - Paths are relative to the project root (e.g. index.html, js/game.js). Never absolute, never with "..".
-- The game must be playable by opening index.html (self-contained HTML + JS, Canvas or Three.js via CDN).
+- Use the technology, build tools and file layout that the request or brief asks for (for example TypeScript, Vite or npm packages). In an existing project, keep the stack it already uses. Only when none is asked for, make a self-contained HTML + JS game (Canvas, or Three.js via CDN) that is playable by opening index.html.
+- In an npm project, include package.json with a "dev" script and package versions that exist and work together (check their peer requirements). index.html must load the project's source code.
+- When something fails, fix it in the source files. Never get around an error by replacing the game with a copy written inside index.html.
 - No commentary, no markdown fences outside the file blocks. Your entire reply is file blocks.
 - Close EVERY block you open. A response with an unterminated block is discarded.`;
 

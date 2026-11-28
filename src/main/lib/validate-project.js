@@ -5,11 +5,11 @@
 // complete a build.
 //
 // Checks:
-//   1. Entry point exists and every local file it references exists.
+//   1. Entry point exists and every local file it references exists. In an npm
+//      project with code in src/, index.html must load local code.
 //   2. Syntax check on classic scripts (ES modules are covered by the runtime check).
-//   3. `npm run build` IF the project defines one and the user has approved running
-//      the project's commands (lib/project-scripts.js). NOT a sandbox: the script
-//      runs with the user's privileges; documented limitation.
+//   3. `npm run build` IF the project defines one (lib/project-scripts.js). NOT a
+//      sandbox: the script runs with the user's privileges; documented limitation.
 //   4. Runtime health: the embedded preview must report ready and emit no
 //      error-level console messages. Reload the preview first so validation
 //      never reads stale state.
@@ -20,6 +20,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const vm = require('node:vm');
+const { readPackage } = require('./project-scripts.js');
 
 // Console noise that is NOT the game's fault: favicon 404s, and Electron's own
 // dev-mode security banner (emitted for ANY page without a CSP meta, including
@@ -39,6 +40,65 @@ function collapse(messages, max = 10) {
   return out.length > max ? [...out.slice(0, max), `…and ${out.length - max} more different messages`] : out;
 }
 
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+// Where a console error came from, so the Developer can find it: the file, the line
+// and the code on that line. The code is read from the game's own local server,
+// because a dev server converts files (TypeScript) and line numbers can then differ
+// from the file on disk. Returns '' when the place isn't known.
+async function describeSite({ source, line } = {}, fetchImpl = fetch) {
+  let url;
+  try { url = new URL(source); } catch { return ''; }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+  const local = LOCAL_HOSTS.has(url.hostname);
+  const file = local ? url.pathname.replace(/^\/+/, '') || 'index.html' : `${url.origin}${url.pathname}`;
+  if (!(line > 0)) return ` (in ${file})`;
+  let code = '';
+  if (local) {
+    try {
+      const res = await fetchImpl(url.href, { redirect: 'error', signal: AbortSignal.timeout(2000) });
+      if (res.ok) code = ((await res.text()).split('\n')[line - 1] || '').trim();
+    } catch { /* the file and line are still worth reporting */ }
+  }
+  const quoted = code ? `: ${code.length > 200 ? `${code.slice(0, 200)}…` : code}` : '';
+  return ` (at ${file}, line ${line}${local ? ' as served' : ''}${quoted})`;
+}
+
+// Does index.html load any local code at all: a script file, or an inline import?
+function loadsLocalCode(html) {
+  const live = html.replace(/<!--[\s\S]*?-->/g, '');
+  for (const m of live.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    const src = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(m[1]);
+    if (src && !/^(https?:|data:|\/\/)/i.test(src[1])) return true;
+    if (/(?:\bfrom\s*|\bimport\s*\(?\s*)["'](?:\.{1,2}\/|\/(?!\/))/.test(m[2])) return true;
+  }
+  return false;
+}
+
+// A project can keep its source in src/ while index.html holds a different game
+// written inline. That page runs, so only this notices the real code is unused.
+// Returns the unused files, or none. Webpack adds the script tag itself.
+async function unusedSource(root, pkg) {
+  const deps = { ...(pkg && pkg.dependencies), ...(pkg && pkg.devDependencies) };
+  if (!pkg || deps.webpack) return [];
+  let html;
+  try { html = await fs.readFile(path.join(root, 'index.html'), 'utf8'); } catch { return []; }
+  if (loadsLocalCode(html)) return [];
+  const found = [];
+  const walk = async (dir) => {
+    let entries;
+    try { entries = await fs.readdir(path.join(root, dir), { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const rel = `${dir}/${e.name}`;
+      if (e.isDirectory()) await walk(rel);
+      else if (/\.(ts|tsx|js|jsx|mjs)$/i.test(e.name) && !/\.(d|test|spec)\.\w+$/i.test(e.name)) found.push(rel);
+    }
+  };
+  await walk('src');
+  // The usual starting files first, so the message names a useful one.
+  return found.sort((a, b) => Number(/^src\/(main|index)\./.test(b)) - Number(/^src\/(main|index)\./.test(a)));
+}
+
 const CHECKLIST = [
   ['game loop', /requestAnimationFrame|setAnimationLoop|setInterval/],
   ['input handling', /addEventListener\(\s*['"](key|pointer|mouse|touch|click)/i],
@@ -54,6 +114,7 @@ async function exists(p) { return fs.access(p).then(() => true, () => false); }
 function waitForPreview(preview, { timeoutMs = 20000, settleMs = 5000 } = {}) {
   return new Promise((resolve) => {
     const errors = [];
+    const sites = []; // sites[i] is where errors[i] came from, if known
     const consoleWarnings = [];
     let ready = false;
     let finished = false;
@@ -66,13 +127,13 @@ function waitForPreview(preview, { timeoutMs = 20000, settleMs = 5000 } = {}) {
         preview.off('preview:fail', onFail);
       }
       clearTimeout(timer);
-      resolve({ ready, errors, consoleWarnings });
+      resolve({ ready, errors, sites, consoleWarnings });
     };
     const onConsole = (m) => {
       const level = typeof m === 'object' ? m.level : m;
       const msg = typeof m === 'object' ? m.message : String(m);
       if (NOISE.some((re) => re.test(msg))) return;
-      if (level >= ERROR_LEVEL) errors.push(msg);
+      if (level >= ERROR_LEVEL) { sites[errors.length] = { source: m.source, line: m.line }; errors.push(msg); }
       else if (level === WARNING_LEVEL) consoleWarnings.push(msg);
     };
     const onReady = () => { ready = true; setTimeout(done, settleMs); }; // let runtime errors surface
@@ -103,6 +164,15 @@ async function validateProject({ root, preview = null, entryFile = 'index.html',
     checks.push('entry+references');
   }
 
+  // 1b. The page must still use the project's own code.
+  const pkg = await readPackage(root);
+  if (entryFile === 'index.html') {
+    const unused = await unusedSource(root, pkg);
+    if (unused.length) {
+      blocking.push(`index.html doesn't load any of the project's own code, although src/ has some (for example ${unused[0]}). Load the game from index.html (for example <script type="module" src="/${unused[0]}"></script>) and fix errors in the source files; don't replace the game with a copy written inside index.html.`);
+    }
+  }
+
   // 2. Best-effort syntax check for classic scripts.
   const jsFiles = await listJs(root);
   for (const f of jsFiles) {
@@ -116,10 +186,7 @@ async function validateProject({ root, preview = null, entryFile = 'index.html',
   checks.push('syntax');
 
   // 3. Build, only if the project defines one. NOTE: this runs AI-generated
-  // scripts with the user's privileges, so it goes through the approval in
-  // preview.scripts. runBuildStep=false disables it.
-  let pkg = null;
-  try { pkg = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8')); } catch {}
+  // scripts with the user's privileges. runBuildStep=false disables it.
   if (runBuildStep && pkg && pkg.scripts && pkg.scripts.build) {
     const runner = preview && preview.scripts;
     if (runner) emit({ type: 'stage', stage: 'building' });
@@ -143,7 +210,14 @@ async function validateProject({ root, preview = null, entryFile = 'index.html',
     if (preview.reload) { try { preview.reload(); } catch {} }
     const r = await waitForPreview(preview, runtime);
     if (!r.ready) blocking.push('Preview never reported ready');
-    collapse(r.errors).forEach((e) => blocking.push(`Runtime error: ${e}`));
+    const places = new Map(); // a repeating error looks its place up once
+    const located = await Promise.all(r.errors.map(async (message, i) => {
+      const site = r.sites[i] || {};
+      const key = `${site.source}:${site.line}`;
+      if (!places.has(key)) places.set(key, describeSite(site));
+      return message + await places.get(key);
+    }));
+    collapse(located).forEach((e) => blocking.push(`Runtime error: ${e}`));
     const warned = collapse(r.consoleWarnings);
     warned.forEach((w) => warnings.push(`Console warning: ${w}`));
     if (warned.length) emit({ type: 'stage', stage: 'testing', detail: `console warnings, not blocking: ${warned.slice(0, 3).join(' · ')}` });
@@ -188,4 +262,4 @@ async function listJs(root, dir = root, out = []) {
   return out;
 }
 
-module.exports = { validateProject, waitForPreview, listJs };
+module.exports = { validateProject, waitForPreview, listJs, describeSite, unusedSource };

@@ -81,7 +81,7 @@ All artifacts are built by GitHub Actions on every tag push. See [STYLING.md](ST
 ## Notes & limitations
 
 - The game-build loop needs a configured AI provider and at least one coding-agent CLI installed and authenticated. With neither, GameVolley reports the gap honestly rather than faking a result.
-- The build pipeline is wired end-to-end with an execution-level validation gate (entry references, JS syntax, optional build, embedded-preview runtime health) plus a Critic review — but end-to-end runs need your real credentials/CLIs and are not exercised in CI, which uses mocks. If a project defines `npm run build`, that script runs with your user privileges (timeout + output cap are damage limiters, not a sandbox).
+- The build pipeline is wired end-to-end with an execution-level validation gate (entry references, JS syntax, optional build, embedded-preview runtime health) plus a Critic review — but end-to-end runs need your real credentials/CLIs and are not exercised in CI, which uses mocks. **GameVolley runs a game project's npm commands without asking:** when it opens or builds a project that has a `package.json`, it can download its packages (package install scripts stay off) and run its `dev`/`start` and `build` scripts. Those scripts and the code they load, including code an AI wrote, run with your user privileges. Timeouts and output caps are damage limiters, not a sandbox, so only open projects you trust.
 
 ## Privacy
 

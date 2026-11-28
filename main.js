@@ -969,24 +969,6 @@ ipcMain.handle('run:stop', () => { if (current) { current.ctl.abort(); current.r
 let projectManager, previewManager, agentManager, gameAgents, projectScripts;
 let currentGame = null;
 function sendGame(ev) { if (win && !win.isDestroyed()) win.webContents.send('gamevolley:event', ev); }
-// Nothing from a game project runs through npm until this box is answered "yes".
-// "Don't run" is the default, also for Esc and Enter.
-async function askToRunScripts(info) {
-  const detail = [
-    `Folder: ${info.root}`,
-    info.needsInstall ? `\nGameVolley will download these npm packages (their install scripts stay off):\n${info.packages.join('\n') || '  (none listed)'}` : '',
-    `\nIt will run these commands from package.json:\n${info.scripts.join('\n') || '  (none)'}`,
-    info.hasNpmrc ? '\nThis project has an .npmrc file, which can change where packages come from.' : '',
-    '\nThese commands run code from this project, including files an AI wrote, with the same access to this PC as you. Only allow projects you trust. Your answer lasts until you close GameVolley, and you are asked again if package.json or the bundler setup changes.',
-  ].filter(Boolean).join('\n');
-  const { response } = await dialog.showMessageBox(win, {
-    type: 'warning', title: 'Run this game’s npm commands?',
-    message: 'This game needs npm to run. Allow it?',
-    detail, buttons: ['Don’t run', 'Allow for this project'], defaultId: 0, cancelId: 0, noLink: true,
-  });
-  return response === 1;
-}
-
 function setupGameVolley() {
   if (projectManager) return; // idempotent across secondary window lifecycle
   projectManager = new ProjectManager((ev) => sendGame(ev));
@@ -994,7 +976,7 @@ function setupGameVolley() {
   try {
     projectManager.checkpoints.setSnapshotRoot(path.join(app.getPath('userData'), 'checkpoints'));
   } catch {}
-  projectScripts = new ProjectScripts({ approve: askToRunScripts, onEvent: (ev) => sendGame(ev) });
+  projectScripts = new ProjectScripts({ onEvent: (ev) => sendGame(ev) });
   previewManager = new PreviewManager({ window: win, onEvent: (ev) => sendGame(ev), scripts: projectScripts });
   gameAgents = { codex: new CodexAgent(), claude: new ClaudeCodeAgent(), gemini: new GeminiAgent() };
   agentManager = new AgentManager({
@@ -1132,7 +1114,6 @@ ipcMain.handle('preview:load', async () => {
   if (!a) return { ok: false, message: 'No active project.' };
   const entry = await projectManager.detectEntryPoint();
   if (!entry) return { ok: false, message: 'No playable entry point found in the project.' };
-  projectScripts.forgetRefusals(); // opening a game is a fresh chance to say yes
   await previewManager.loadProject({ projectPath: a.path, entry });
   if (previewManager.unavailable) return { ok: false, message: previewManager.unavailable };
   return { ok: true, entry };
@@ -1140,8 +1121,7 @@ ipcMain.handle('preview:load', async () => {
 ipcMain.handle('preview:reload', async () => {
   const a = projectManager.getActive();
   if (!previewManager.unavailable || !a) { previewManager.reload(); return { ok: true }; }
-  // The game couldn't be shown last time: try again, asking again if it was refused.
-  projectScripts.forgetRefusals();
+  // The game couldn't be shown last time: try again.
   const entry = await projectManager.detectEntryPoint();
   if (entry) await previewManager.loadProject({ projectPath: a.path, entry });
   return { ok: !previewManager.unavailable };

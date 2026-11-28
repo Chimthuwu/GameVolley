@@ -83,7 +83,7 @@ const CREATIVE_DIRECTOR_SYSTEM = `You are the Creative Director for an AI game s
 
 Include exactly these sections:
 1. CONCEPT & CORE LOOP — one paragraph on what the player does and why it's fun.
-2. TECHNOLOGY — recommend ONE approach. Prefer a single self-contained HTML + JS (Canvas or Three.js) game unless the idea clearly needs a framework. If you pick Three.js, say so explicitly.
+2. TECHNOLOGY — if the player names technologies, tools or a file layout, use exactly those. Otherwise recommend ONE approach, preferring a single self-contained HTML + JS (Canvas or Three.js) game unless the idea clearly needs a framework. If you pick Three.js, say so explicitly.
 3. GAMEPLAY — concrete mechanics, controls, win/lose, scoring, difficulty (state the ramp: what gets harder, when).
 4. STRUCTURE — level/world layout and progression.
 5. VISUALS — art direction, colour palette, lighting, key effects.
@@ -95,7 +95,7 @@ INTENT FIDELITY: the player's idea is the north star. If they ask for "the best"
 
 Keep the whole brief under 600 words. The coding agent will follow it literally.`;
 
-const CRITIC_SYSTEM = `You are the QA Critic for an AI game studio. You are given the development brief and a summary of the implemented project (file tree + key files). Reason carefully about whether the PLAYABLE game would satisfy the brief and be fun.
+const CRITIC_SYSTEM = `You are the QA Critic for an AI game studio. You are given the player's own request, the development brief when there is one, and a summary of the implemented project (file tree + key files). Judge against the player's request first: the brief is only a summary of it, and where the two differ the request wins. Reason carefully about whether the PLAYABLE game would satisfy it and be fun.
 
 Report concrete, actionable findings only. Put each finding on its own line as:
 [SEVERITY] <finding>
@@ -111,6 +111,12 @@ INTENT FIDELITY: also judge whether the build delivers the ambition of the brief
 
 Do NOT invent problems you cannot support. At the very end, add exactly one line:
 VERDICT: <SHIP | CLOSE | NEEDS-WORK>`;
+
+// The Director's brief is a short summary, so the Developer also gets the player's
+// own words: a detailed request must not shrink on the way to the code.
+function fullRequest(idea) {
+  return `THE PLAYER'S FULL REQUEST (this decides: the brief is only a summary, so where the brief differs from this or leaves something out, follow this):\n${idea}`;
+}
 
 function throwIfStopped(signal) {
   if (signal && signal.aborted) throw Object.assign(new Error('Build stopped (aborted).'), { cancelled: true });
@@ -187,7 +193,7 @@ class AgentManager {
     return res.text;
   }
 
-  async _review(brief, { signal, onEvent, buildContext }) {
+  async _review(brief, { request = '', followUp = false, signal, onEvent, buildContext }) {
     const summary = await this.projectManager.getProjectSummary(buildContext).catch(() => ({ name: '', entry: null, tree: [], manifest: '' }));
     // Q3: the Critic reviews the REAL code, not 6 hand-picked filenames at 1500
     // chars: entry file + all project JS/CSS, head+tail truncated, ~24 KB total.
@@ -196,7 +202,12 @@ class AgentManager {
       exts: /\.(js|mjs|cjs|ts|html|htm|css)$/i,
       header: 'PROJECT CODE',
     });
-    const ctx = `DEVELOPMENT BRIEF:\n${brief}\n\nPROJECT SUMMARY:\n${JSON.stringify({ entry: summary.entry, tree: summary.tree.slice(0, 60) }, null, 2)}${codeCtx}`;
+    const asked = [
+      request ? `THE PLAYER'S REQUEST:\n${request}` : '',
+      followUp ? 'This was a change to an EXISTING game. Judge whether the request was carried out and nothing that worked was broken.' : '',
+      brief ? `DEVELOPMENT BRIEF (a summary of the request):\n${brief}` : '',
+    ].filter(Boolean).join('\n\n');
+    const ctx = `${asked}\n\nPROJECT SUMMARY:\n${JSON.stringify({ entry: summary.entry, tree: summary.tree.slice(0, 60) }, null, 2)}${codeCtx}`;
     const picked = await this._autoRoleModel('critic');
     const provider = this.providers.getProvider(picked.providerId);
     const model = picked.model;
@@ -359,8 +370,11 @@ class AgentManager {
   }
 
   // Shared bounded round loop with the completion policy documented at the top.
-  async _runRounds({ buildTask, brief, signal, onEvent, maxRounds, includeCodeContext = false, maxMed = DEFAULT_MAX_MED }) {
-    const rounds = clampRounds(maxRounds);
+  async _runRounds({ buildTask, brief, request = '', followUp = false, signal, onEvent, maxRounds, includeCodeContext = false, maxMed = DEFAULT_MAX_MED }) {
+    const chosenRounds = clampRounds(maxRounds);
+    let rounds = chosenRounds;
+    let reviews = 0;
+    let openFindings = null; // the latest review's findings, until another review replaces them
     // Capture immutable project context for this build.
     const buildContext = this.projectManager.startBuildContext();
     const root = buildContext.path;
@@ -430,6 +444,8 @@ class AgentManager {
           }
           this._emit(onEvent, { type: 'validation:failed', round, checks: validation.checks, blocking: validation.blocking });
           feedback = `VALIDATION FAILED — fix these execution-level problems:\n${validation.blocking.map((b) => `- ${b}`).join('\n')}`;
+          // A fix that broke the build mustn't make the review findings disappear.
+          if (openFindings) feedback += `\n\nStill open from the last review (address these too):\n${openFindings}`;
           continue;
         }
 
@@ -438,7 +454,8 @@ class AgentManager {
         validatedAnyRound = true;
 
         this._emit(onEvent, { type: 'progress', phase: 'review', round, maxRounds: rounds });
-        lastReview = await this._review(brief, { signal, onEvent, buildContext });
+        lastReview = await this._review(brief, { request, followUp, signal, onEvent, buildContext });
+        reviews++;
         // Completion bar (Q8): no HIGH and at most `maxMed` MED findings ships.
         const high = lastReview.findings.filter((f) => f.severity === 'HIGH');
         const med = lastReview.findings.filter((f) => f.severity === 'MED');
@@ -447,7 +464,15 @@ class AgentManager {
           this._emit(onEvent, { type: 'stage', stage: 'success' });
           return { completed: true, round, rounds, entry: lastEntry, review: lastReview, validation };
         }
-        feedback = `Review findings to address:\n${lastReview.findings.map((f) => `- [${f.severity}] ${f.message}`).join('\n')}`;
+        const listed = lastReview.findings.map((f) => `- [${f.severity}] ${f.message}`).join('\n');
+        openFindings = listed || null;
+        feedback = `Review findings to address:\n${listed}`;
+        // Build errors can use up every round before the first review. Its findings
+        // still get one round of fixes, unless only one round was chosen.
+        if (reviews === 1 && round === rounds && chosenRounds > 1 && lastReview.findings.length) {
+          rounds++;
+          this._emit(onEvent, { type: 'stage', stage: 'extra round', detail: 'the first review came on the last round, so one more round is added to fix what it found' });
+        }
       }
 
       // Out of rounds and not complete: never wipe the project (Q1). If a round
@@ -490,9 +515,9 @@ class AgentManager {
     this._emit(onEvent, { type: 'progress', phase: 'brief', round: 0, maxRounds: clampRounds(maxRounds) });
     const brief = await this._brief(idea, { signal, onEvent });
 
-    const task = `Implement the game described by this development brief as a real, PLAYABLE project in the current working directory. Create every file in the FILE PLAN. The result must run by opening index.html (or the project's dev server). Prioritise: it must actually run without errors, be fun, and match the brief. Brief:\n\n${brief}`;
+    const task = `Implement this game as a real, PLAYABLE project in the current working directory. Create every file in the brief's FILE PLAN. The result must run by opening index.html (or the project's dev server). Prioritise: it must actually run without errors, be fun, and match the player's request.\n\nDEVELOPMENT BRIEF (the Creative Director's summary):\n${brief}\n\n${fullRequest(idea)}`;
 
-    const out = await this._runRounds({ buildTask: task, brief, signal, onEvent, maxRounds, maxMed });
+    const out = await this._runRounds({ buildTask: task, brief, request: idea, signal, onEvent, maxRounds, maxMed });
     this._emit(onEvent, { type: 'game:done', result: this._result(out) });
     return {
       brief,
@@ -520,7 +545,7 @@ class AgentManager {
     const summary = await this.projectManager.getProjectSummary().catch(() => ({ name: '', entry: null, tree: [], manifest: '' }));
     const baseTask = `You are improving an EXISTING game project in the current working directory. Follow the user's instruction literally — do not change the game's core concept unless asked. Respect the existing code style and files.\n\nEXISTING PROJECT:\n${JSON.stringify({ entry: summary.entry, tree: summary.tree.slice(0, 80) }, null, 2)}\n\nUSER INSTRUCTION:\n${instruction}`;
 
-    const out = await this._runRounds({ buildTask: baseTask, brief: '', signal, onEvent, maxRounds, maxMed, includeCodeContext: true });
+    const out = await this._runRounds({ buildTask: baseTask, brief: '', request: instruction, followUp: true, signal, onEvent, maxRounds, maxMed, includeCodeContext: true });
     this._emit(onEvent, { type: 'game:done', result: this._result(out) });
     return { entry: out.entry, review: out.review, rounds: out.round, completed: out.completed, validation: out.validation };
   }

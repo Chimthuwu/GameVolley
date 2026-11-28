@@ -1,4 +1,4 @@
-// Running a game project's npm commands: nothing without approval, npm found safely,
+// Running a game project's npm commands: run without asking, npm found safely,
 // install scripts off, and the dev server started, reused and stopped. The tests that
 // run npm use the real one, offline, with a package from a local folder.
 const { test, before, after } = require('node:test');
@@ -53,27 +53,20 @@ test('npm is taken from PATH by full path, never from the project folder', { ski
   assert.strictEqual(findNpm(root, { Path: `.;${root}` }, 'win32'), null);
 });
 
-test('nothing runs unless the user says yes, and a "no" is asked again only after a retry', async (t) => {
-  const root = project(t, { scripts: { dev: mark('ran-dev'), build: mark('ran-build') } });
-  for (const approve of [async () => false, async () => undefined, async () => { throw new Error('dialog broke'); }, async () => 'yes']) {
-    const scripts = new ProjectScripts({ approve });
-    assert.strictEqual((await scripts.build(root, pkgOf(root))).status, 'skipped');
-    assert.strictEqual((await scripts.startDev(root, pkgOf(root))).ok, false);
-  }
-  assert.strictEqual((await new ProjectScripts().build(root, pkgOf(root))).status, 'skipped', 'no approver means no');
-  assert.ok(!has(root, 'ran-dev') && !has(root, 'ran-build'), 'neither command ran');
-
-  let asked = 0;
-  const scripts = new ProjectScripts({ approve: async () => { asked++; return false; } });
-  await scripts.build(root, pkgOf(root));
-  await scripts.startDev(root, pkgOf(root));
-  assert.strictEqual(asked, 1, 'one question, not one per command');
-  scripts.forgetRefusals();
-  await scripts.build(root, pkgOf(root));
-  assert.strictEqual(asked, 2);
+test('the commands run straight away', async (t) => {
+  const root = project(t, { scripts: { dev: 'node server.js', build: mark('ran-build') } }, { 'server.js': SERVER });
+  const scripts = new ProjectScripts();
+  t.after(() => scripts.stop());
+  assert.deepStrictEqual(await scripts.build(root, pkgOf(root)), { status: 'ok' });
+  assert.ok(has(root, 'ran-build'));
+  const started = await scripts.startDev(root, pkgOf(root));
+  assert.strictEqual(started.ok, true, started.reason);
+  // Stopped here, not in a hook: the folder can't be removed while the server uses it.
+  scripts.stop();
+  assert.ok(await eventually(async () => (await reachable(started.url)) === null));
 });
 
-test('changing the commands, packages or bundler setup asks again', (t) => {
+test('changing the commands, packages or bundler setup changes what counts as the same dev server', (t) => {
   const root = project(t, { scripts: { dev: 'vite' }, dependencies: { three: '0.170.0' } });
   const first = fingerprint(root, pkgOf(root));
   assert.strictEqual(fingerprint(root, pkgOf(root)), first);
@@ -96,15 +89,11 @@ test('real npm: installs with install scripts off, then builds; a failing build 
     'vendor/localpkg/package.json': { name: 'localpkg', version: '1.0.0', scripts: { postinstall: mark('ran-package-postinstall') } },
     'build.js': "require('fs').writeFileSync('built','x'); console.log('built fine');",
   });
-  const asked = [];
-  const scripts = new ProjectScripts({ approve: async (info) => { asked.push(info); return true; } });
+  const scripts = new ProjectScripts();
   assert.deepStrictEqual(await scripts.build(root, pkgOf(root)), { status: 'ok' });
   assert.ok(has(root, 'node_modules/localpkg/package.json'), 'the package was installed');
   assert.ok(has(root, 'built'), 'the build ran');
   assert.ok(!has(root, 'ran-project-postinstall') && !has(root, 'vendor/localpkg/ran-package-postinstall'), 'no install script ran');
-  assert.strictEqual(asked[0].needsInstall, true);
-  assert.ok(asked[0].scripts.some((s) => s.includes('node build.js')), 'the question shows the command');
-  assert.ok(asked[0].packages.some((p) => p.includes('localpkg')), 'and the packages');
 
   write(root, 'build.js', "console.error('src/game.ts(3,1): error TS1005'); process.exit(2);");
   const failed = await scripts.build(root, pkgOf(root));
@@ -114,7 +103,7 @@ test('real npm: installs with install scripts off, then builds; a failing build 
 
 test('real npm: the dev server is started, reused and really stopped', async (t) => {
   const root = project(t, { scripts: { dev: 'node server.js' } }, { 'server.js': SERVER });
-  const scripts = new ProjectScripts({ approve: async () => true });
+  const scripts = new ProjectScripts();
   t.after(() => scripts.stop());
   const started = await scripts.startDev(root, pkgOf(root));
   assert.strictEqual(started.ok, true, started.reason);
@@ -126,12 +115,12 @@ test('real npm: the dev server is started, reused and really stopped', async (t)
 
 test('real npm: a dev server that dies or never gives an address is reported, not left running', async (t) => {
   const dies = project(t, { scripts: { dev: 'node boom.js' } }, { 'boom.js': "console.error('Error: port exploded'); process.exit(1);" });
-  const a = await new ProjectScripts({ approve: async () => true }).startDev(dies, pkgOf(dies));
+  const a = await new ProjectScripts().startDev(dies, pkgOf(dies));
   assert.strictEqual(a.ok, false);
   assert.match(a.reason, /port exploded/);
 
   const silent = project(t, { scripts: { start: 'node wait.js' } }, { 'wait.js': 'setInterval(() => {}, 1000);' });
-  const scripts = new ProjectScripts({ approve: async () => true, devTimeoutMs: 2500 });
+  const scripts = new ProjectScripts({ devTimeoutMs: 2500 });
   const b = await scripts.startDev(silent, pkgOf(silent));
   assert.strictEqual(b.ok, false);
   assert.match(b.reason, /no local address/);
@@ -140,7 +129,7 @@ test('real npm: a dev server that dies or never gives an address is reported, no
 
 test('a missing npm is a message, not a crash', async (t) => {
   const root = project(t, { scripts: { dev: 'vite', build: 'vite build' } });
-  const scripts = new ProjectScripts({ approve: async () => true, npm: () => null });
+  const scripts = new ProjectScripts({ npm: () => null });
   assert.match((await scripts.build(root, pkgOf(root))).output, /npm was not found/);
   assert.match((await scripts.startDev(root, pkgOf(root))).reason, /npm was not found/);
 });
@@ -180,13 +169,13 @@ function fakePreview(events, scripts) {
 }
 const DEV_ENTRY = { type: 'devserver', command: 'npm run dev', url: 'http://localhost:5173' };
 
-test('preview: a refused TypeScript game explains itself instead of showing a broken page', async (t) => {
-  const root = project(t, { scripts: { dev: 'vite', build: 'vite build' } },
+test('preview: a TypeScript game that npm can’t run explains itself instead of showing a broken page', async (t) => {
+  const root = project(t, { scripts: { dev: 'vite', build: 'vite build' }, dependencies: { vite: '6.0.5' } },
     { 'index.html': '<script type="module" src="/src/main.ts"></script>', 'src/main.ts': "import './styles.css';" });
   const events = [];
-  const preview = fakePreview(events, new ProjectScripts({ approve: async () => false }));
+  const preview = fakePreview(events, new ProjectScripts({ npm: () => null }));
   await preview.loadProject({ projectPath: root, entry: DEV_ENTRY });
-  assert.match(preview.unavailable, /needs its dev server.*chose not to run/s);
+  assert.match(preview.unavailable, /needs its dev server.*npm was not found/s);
   assert.ok(events.some((e) => e.type === 'preview:error'));
   assert.ok(!events.some((e) => e.type === 'preview:ready'), 'never reported as ready');
   assert.ok(preview.view.webContents.urls[0].startsWith('data:text/html'));
@@ -198,10 +187,10 @@ test('preview: a refused TypeScript game explains itself instead of showing a br
   await preview.close();
 });
 
-test('preview: a refused game that works without npm is shown from index.html', async (t) => {
+test('preview: a game that works without npm is shown from index.html when npm can’t run', async (t) => {
   const root = project(t, { scripts: { dev: 'vite' } }, { 'index.html': '<h1>plain</h1>' });
   const events = [];
-  const preview = fakePreview(events, new ProjectScripts({ approve: async () => false }));
+  const preview = fakePreview(events, new ProjectScripts({ npm: () => null }));
   t.after(() => preview.close());
   const url = await preview.loadProject({ projectPath: root, entry: DEV_ENTRY });
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/index\.html$/);
@@ -209,10 +198,10 @@ test('preview: a refused game that works without npm is shown from index.html', 
   assert.ok(events.some((e) => e.type === 'stage' && /showing index\.html directly/.test(e.detail)));
 });
 
-test('preview and build gate use the approved dev server and build', async (t) => {
+test('preview and build gate use the dev server and build', async (t) => {
   const root = project(t, { scripts: { dev: 'node server.js', build: 'node -e "process.exit(1)"' } },
     { 'server.js': SERVER, 'index.html': '<h1>x</h1>' });
-  const scripts = new ProjectScripts({ approve: async () => true });
+  const scripts = new ProjectScripts();
   const preview = fakePreview([], scripts);
   t.after(async () => { await preview.close(); scripts.stop(); });
   const url = await preview.loadProject({ projectPath: root, entry: DEV_ENTRY });

@@ -9,8 +9,8 @@
 // Two project kinds are supported:
 //   - 'file'      -> served by a tiny isolated static HTTP server (avoids file://
 //                   fetch/CORS quirks) and loaded over http://127.0.0.1.
-//   - 'devserver' -> with the user's approval (lib/project-scripts.js) we start the
-//                    project's dev server and load the address it prints.
+//   - 'devserver' -> we start the project's dev server (lib/project-scripts.js)
+//                    and load the address it prints.
 //
 // Electron is required lazily so this module can be unit-tested in plain Node with
 // an injected mock for the BrowserWindow/WebContentsView surface.
@@ -97,7 +97,7 @@ const escapeHtml = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<
 
 class PreviewManager {
   constructor({ window = null, onEvent = () => {}, electron = null, scripts = null } = {}) {
-    this.scripts = scripts;   // runs the project's npm commands, after approval
+    this.scripts = scripts;   // runs the project's npm commands
     this.unavailable = null;  // why the current game can't be shown, if it can't
     this.window = window;
     this._onEvent = onEvent;
@@ -173,8 +173,8 @@ class PreviewManager {
     });
     // The page that explains why a game can't be shown is not "the game is ready".
     wc.on('did-finish-load', () => { if (!this.unavailable) this._emit({ type: 'preview:ready' }); });
-    wc.on('console-message', (_e, level, message) => {
-      if (level >= 2) this._emit({ type: 'preview:console', level, message });
+    wc.on('console-message', (_e, level, message, line, source) => {
+      if (level >= 2) this._emit({ type: 'preview:console', level, message, line, source });
     });
 
     // While fullscreen the game has the keyboard, so Esc has to be caught here.
